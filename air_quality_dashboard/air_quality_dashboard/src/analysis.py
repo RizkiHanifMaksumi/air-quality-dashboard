@@ -92,19 +92,32 @@ def agreement_verdict(m, var="PM2.5"):
     return s
 
 
-def calibrate(df, ref="pm25_spku", raw="pm25_raw", rh="rh_raw", split=0.7):
-    """Kalibrasi linier LCS: SPKU ~ raw + RH. Latih pada 70% awal (kronologis), uji 30% akhir."""
-    d = df[["time", ref, raw, rh]].dropna().sort_values("time")
+def _reg(y, p):
+    e = p - y
+    ss = ((y - y.mean()) ** 2).sum()
+    return {"R2": 1 - (e ** 2).sum() / ss, "RMSE": float(np.sqrt((e ** 2).mean())),
+            "MAE": float(np.abs(e).mean()), "Bias": float(e.mean())}
+
+
+def calibrate_models(df, ref="pm25_spku", raw="pm25_raw", temp="temp_lcs", rh="rh_raw", split=0.7):
+    """SLR: SPKU ~ Raw. MLR: SPKU ~ Raw + Suhu LCS + RH LCS.
+    'full' = dilatih & dinilai pada seluruh data (seperti laporan); 'holdout' = latih 70% awal, uji 30% akhir."""
+    d = df[["time", ref, raw, temp, rh]].dropna().sort_values("time").reset_index(drop=True)
     if len(d) < 30:
         return None
     k = int(len(d) * split)
     tr, te = d.iloc[:k], d.iloc[k:]
-    model = LinearRegression().fit(tr[[raw, rh]], tr[ref])
-    te = te.assign(pm25_cal=model.predict(te[[raw, rh]]))
-    full = d.assign(pm25_cal=model.predict(d[[raw, rh]]))
-    return {"model": model, "test": te, "full": full,
-            "before": agreement(te, ref, raw), "after": agreement(te, ref, "pm25_cal"),
-            "eq": f"PM2.5 = {model.intercept_:.2f} + {model.coef_[0]:.3f}·Raw + {model.coef_[1]:.3f}·RH"}
+    out = {"data": d, "split_time": te["time"].iloc[0],
+           "raw_full": _reg(d[ref], d[raw]), "raw_holdout": _reg(te[ref], te[raw])}
+    for name, cols in {"SLR": [raw], "MLR": [raw, temp, rh]}.items():
+        m = LinearRegression().fit(d[cols], d[ref])
+        mt = LinearRegression().fit(tr[cols], tr[ref])
+        c = m.coef_
+        eq = f"PM2.5 = {m.intercept_:.2f} + {c[0]:.3f}·Raw" + (
+            f" {c[1]:+.3f}·Suhu {c[2]:+.3f}·RH" if len(c) > 1 else "")
+        out[name] = {"pred": m.predict(d[cols]), "full": _reg(d[ref], m.predict(d[cols])),
+                     "holdout": _reg(te[ref], mt.predict(te[cols])), "eq": eq}
+    return out
 
 
 # ---------------------------------------------------------------- uji statistik
@@ -270,4 +283,35 @@ def pollutant_summary(df, cols):
         if c in ISPU_BP:
             row["ISPU rata-rata"] = round(df[c].apply(lambda v: ispu(v, c)).mean(), 1)
         rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def welch_test(df, value, group, ga, gb):
+    x = df.loc[df[group] == ga, value].dropna()
+    y = df.loc[df[group] == gb, value].dropna()
+    if len(x) < 5 or len(y) < 5:
+        return None
+    t, p = stats.ttest_ind(x, y, equal_var=False)
+    u, pu = stats.mannwhitneyu(x, y)
+    sp = np.sqrt((x.var(ddof=1) + y.var(ddof=1)) / 2)
+    return {"nx": len(x), "ny": len(y), "mx": x.mean(), "my": y.mean(), "t": t, "p": p,
+            "U": u, "p_u": pu, "d": (x.mean() - y.mean()) / sp}
+
+
+def autocorr(df, col):
+    s = df.set_index("time")[col].dropna()
+    r1 = s.autocorr(1)
+    return {"n": len(s), "r1": r1, "neff": len(s) * (1 - r1) / (1 + r1)}
+
+
+def episodes(df, col="pm25_spku", thr=55.4, min_len=3):
+    """Episode = PM2.5 di atas ambang selama >= min_len jam berturut-turut (jam kosong memutus episode)."""
+    d = df[["time", col]].reset_index(drop=True)
+    above = d[col] > thr
+    grp = (above != above.shift()).cumsum()
+    rows = []
+    for _, g in d.groupby(grp):
+        if above[g.index[0]] and len(g) >= min_len:
+            rows.append({"Mulai": g["time"].iloc[0], "Selesai": g["time"].iloc[-1],
+                         "Durasi (jam)": len(g), "Puncak (µg/m³)": round(g[col].max(), 1)})
     return pd.DataFrame(rows)

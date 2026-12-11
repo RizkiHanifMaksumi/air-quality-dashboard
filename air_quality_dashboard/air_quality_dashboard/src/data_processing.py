@@ -181,3 +181,17 @@ def outlier_mask(s):
     q1, q3 = s.quantile([.25, .75])
     iqr = q3 - q1
     return (s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)
+
+
+def impute(df):
+    """Imputasi sesuai laporan: interpolasi linear berbasis waktu untuk celah di tengah deret,
+    median untuk bagian kosong di ujung deret. Mengembalikan (df, jumlah sel terisi per variabel)."""
+    idx = df.set_index("time").copy()
+    filled = {}
+    for c in [c for c in VARS if c in idx]:
+        n = int(idx[c].isna().sum())
+        if n:
+            s = idx[c].interpolate(method="time", limit_area="inside")
+            idx[c] = s.fillna(s.median())
+            filled[c] = n
+    return idx.reset_index(), filled
